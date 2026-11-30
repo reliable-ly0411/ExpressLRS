@@ -41,13 +41,19 @@ jobs:
             *) stop 'Unexpected trigger' ;;
           esac
           
-          # Only the fork API uses the repository's built-in token.
-          upstream_api() {
-            curl --fail --silent --show-error --retry 2 --max-time 25 --proto '=https' \
+          # Public GETs never send credentials; only the exact fork branch writes use the built-in token.
+          public_api() {
+            curl -q --fail --silent --show-error --retry 2 --max-time 25 --proto '=https' \
               -H 'Accept: application/vnd.github+json' -H 'Cache-Control: no-cache' \
-              "https://api.github.com/repos/$upstream/$1"
+              "https://api.github.com/repos/$1" || stop "Public GitHub read failed: $1"
           }
-          fork_api() { gh api -H 'Cache-Control: no-cache' "$@"; }
+          upstream_api() { public_api "$upstream/$1"; }
+          fork_write() {
+            local method=$1 endpoint=$2
+            shift 2
+            gh api --hostname github.com --method "$method" "$endpoint" "$@" ||
+              stop "Fork reference write failed: $method $endpoint"
+          }
           
           ref_sha() {
             jq -er --arg ref "$1" --arg pattern "$sha_pattern" '
@@ -57,7 +63,7 @@ jobs:
           }
           upstream_sha() { upstream_api 'git/ref/heads/master' | ref_sha "$source_ref"; }
           mirror_sha() {
-            fork_api "repos/$fork/git/matching-refs/heads/upstream-master" |
+            public_api "$fork/git/matching-refs/heads/upstream-master" |
               jq -er --arg ref "$mirror_ref" --arg pattern "$sha_pattern" '
                 if type != "array" then error("unexpected mirror ref list") else . end
                 | map(select(.ref == $ref))
@@ -68,7 +74,7 @@ jobs:
               '
           }
           
-          identity=$(fork_api "repos/$fork" |
+          identity=$(public_api "$fork" |
             jq -er '[.full_name, .default_branch, .parent.full_name] | join("|")')
           [[ "$identity" == "$fork|master|$upstream" ]] || stop 'Direct fork identity changed'
           
@@ -88,17 +94,17 @@ jobs:
             fi
           
             # The fork shares upstream Git objects. Never check out or run their code.
-            object=$(fork_api "repos/$fork/git/commits/$head" | jq -er '.sha')
+            object=$(public_api "$fork/git/commits/$head" | jq -er '.sha')
             [[ "$object" == "$head" ]] || stop 'Pinned upstream commit unavailable in fork'
             [[ "$(upstream_sha)" == "$head" ]] || stop 'Official master moved during this run'
             [[ "$(mirror_sha)" == "$old" ]] || stop 'Mirror moved during this run'
           
             if [[ -z "$old" ]]; then
-              new=$(fork_api --method POST "repos/$fork/git/refs" -f "ref=$mirror_ref" -f "sha=$head" |
+              new=$(fork_write POST "repos/$fork/git/refs" -f "ref=$mirror_ref" -f "sha=$head" |
                 ref_sha "$mirror_ref")
               mode='created'
             else
-              new=$(fork_api --method PATCH "repos/$fork/git/refs/heads/upstream-master" \
+              new=$(fork_write PATCH "repos/$fork/git/refs/heads/upstream-master" \
                 -f "sha=$head" -F force=false | ref_sha "$mirror_ref")
               mode='fast-forwarded'
             fi
