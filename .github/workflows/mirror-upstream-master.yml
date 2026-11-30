@@ -1,0 +1,115 @@
+name: Mirror upstream master
+'on':
+  schedule:
+    # China Standard Time: 13:17 daily.
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: expresslrs-pure-upstream-master
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'reliable-ly0411/ExpressLRS' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Mirror the exact official master commit without building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          
+          readonly fork='reliable-ly0411/ExpressLRS'
+          readonly upstream='ExpressLRS/ExpressLRS'
+          readonly source_ref='refs/heads/master'
+          readonly mirror_ref='refs/heads/upstream-master'
+          readonly sha_pattern='^[a-f0-9]{40}$'
+          
+          stop() { echo "::error::$*" >&2; exit 1; }
+          [[ "$GITHUB_REPOSITORY" == "$fork" && "$GITHUB_REF" == "$source_ref" ]] ||
+            stop 'Wrong repository or control branch'
+          case "$GITHUB_EVENT_NAME" in
+            schedule|workflow_dispatch) ;;
+            *) stop 'Unexpected trigger' ;;
+          esac
+          
+          # Only the fork API uses the repository's built-in token.
+          upstream_api() {
+            curl --fail --silent --show-error --retry 2 --max-time 25 --proto '=https' \
+              -H 'Accept: application/vnd.github+json' -H 'Cache-Control: no-cache' \
+              "https://api.github.com/repos/$upstream/$1"
+          }
+          fork_api() { gh api -H 'Cache-Control: no-cache' "$@"; }
+          
+          ref_sha() {
+            jq -er --arg ref "$1" --arg pattern "$sha_pattern" '
+              select(.ref == $ref and .object.type == "commit")
+              | .object.sha | select(type == "string" and test($pattern))
+            '
+          }
+          upstream_sha() { upstream_api 'git/ref/heads/master' | ref_sha "$source_ref"; }
+          mirror_sha() {
+            fork_api "repos/$fork/git/matching-refs/heads/upstream-master" |
+              jq -er --arg ref "$mirror_ref" --arg pattern "$sha_pattern" '
+                if type != "array" then error("unexpected mirror ref list") else . end
+                | map(select(.ref == $ref))
+                | if length == 0 then ""
+                  elif length == 1 and .[0].object.type == "commit"
+                  then .[0].object.sha | select(type == "string" and test($pattern))
+                  else error("unexpected mirror ref") end
+              '
+          }
+          
+          identity=$(fork_api "repos/$fork" |
+            jq -er '[.full_name, .default_branch, .parent.full_name] | join("|")')
+          [[ "$identity" == "$fork|master|$upstream" ]] || stop 'Direct fork identity changed'
+          
+          head=$(upstream_sha)
+          old=$(mirror_sha)
+          mode='unchanged'
+          if [[ "$old" != "$head" ]]; then
+            if [[ -n "$old" ]]; then
+              # Compare in the official repository, not an editable fork branch.
+              if ! upstream_api "compare/$old...$head?per_page=1" |
+                jq -e --arg old "$old" '
+                  .base_commit.sha == $old and .merge_base_commit.sha == $old
+                  and .status == "ahead" and .behind_by == 0 and .ahead_by > 0
+                ' >/dev/null; then
+                stop 'Mirror is not an ancestor of official master; refusing to write'
+              fi
+            fi
+          
+            # The fork shares upstream Git objects. Never check out or run their code.
+            object=$(fork_api "repos/$fork/git/commits/$head" | jq -er '.sha')
+            [[ "$object" == "$head" ]] || stop 'Pinned upstream commit unavailable in fork'
+            [[ "$(upstream_sha)" == "$head" ]] || stop 'Official master moved during this run'
+            [[ "$(mirror_sha)" == "$old" ]] || stop 'Mirror moved during this run'
+          
+            if [[ -z "$old" ]]; then
+              new=$(fork_api --method POST "repos/$fork/git/refs" -f "ref=$mirror_ref" -f "sha=$head" |
+                ref_sha "$mirror_ref")
+              mode='created'
+            else
+              new=$(fork_api --method PATCH "repos/$fork/git/refs/heads/upstream-master" \
+                -f "sha=$head" -F force=false | ref_sha "$mirror_ref")
+              mode='fast-forwarded'
+            fi
+            [[ "$new" == "$head" ]] || stop 'Write response did not match pinned commit'
+          fi
+          
+          after=$(mirror_sha)
+          [[ "$after" == "$head" ]] || stop 'Mirror read-back does not match pinned commit'
+          printf 'Mirror %s: %s -> %s\n' "$mode" "$old" "$after"
+          {
+            printf '### Pure upstream mirror\n\n'
+            printf 'Official %s master: `%s`\n\n' "$upstream" "$head"
+            printf 'Fork upstream-master: `%s` (%s)\n' "$after" "$mode"
+          } >> "$GITHUB_STEP_SUMMARY"
